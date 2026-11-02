@@ -85,8 +85,15 @@ struct texture::impl
 #ifdef WIN32
     void copy_from(int texture_id)
     {
-        GL(glCopyImageSubData(
-            texture_id, GL_TEXTURE_2D, 0, 0, 0, 0, id_, GL_TEXTURE_2D, 0, 0, 0, 0, width_, height_, 1));
+        // Blit instead of glCopyImageSubData: textures registered through WGL_NV_DX_interop2 can report an
+        // unsized internal format (GL_BGRA on Intel), which glCopyImageSubData rejects with GL_INVALID_OPERATION.
+        GLuint fbos[2] = {0, 0};
+        GL(glCreateFramebuffers(2, fbos));
+        GL(glNamedFramebufferTexture(fbos[0], GL_COLOR_ATTACHMENT0, texture_id, 0));
+        GL(glNamedFramebufferTexture(fbos[1], GL_COLOR_ATTACHMENT0, id_, 0));
+        GL(glBlitNamedFramebuffer(
+            fbos[0], fbos[1], 0, 0, width_, height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT, GL_NEAREST));
+        GL(glDeleteFramebuffers(2, fbos));
     }
 #endif
 
