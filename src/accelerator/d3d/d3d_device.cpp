@@ -11,13 +11,14 @@
 #include <tbb/concurrent_queue.h>
 #include <tbb/concurrent_unordered_map.h>
 
-#include <d3d11_1.h>
+#include <d3d11_4.h>
 
 #include <GL/glew.h>
 #include <GL/wglew.h>
 
 #include <atlcomcli.h>
 #include <mutex>
+#include <thread>
 
 namespace caspar { namespace accelerator { namespace d3d {
 struct d3d_device::impl : public std::enable_shared_from_this<impl>
@@ -30,6 +31,8 @@ struct d3d_device::impl : public std::enable_shared_from_this<impl>
     std::wstring                        adaptor_name_ = L"N/A";
     std::shared_ptr<ID3D11Device>       device_;
     std::shared_ptr<d3d_device_context> ctx_;
+    std::mutex                          ctx_mutex_;
+    CComPtr<ID3D11Query>                copy_query_;
 
     impl()
     {
@@ -111,6 +114,17 @@ struct d3d_device::impl : public std::enable_shared_from_this<impl>
                 }
             }
 
+            // The immediate context is used from the CEF UI thread, while the GL interop locks textures of this
+            // device from the OpenGL thread
+            CComQIPtr<ID3D11Multithread> multithread(ctx_->context());
+            if (multithread)
+                multithread->SetMultithreadProtected(TRUE);
+
+            D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+            hr                          = device_->CreateQuery(&query_desc, &copy_query_);
+            if (FAILED(hr))
+                CASPAR_THROW_EXCEPTION(bad_alloc() << msg_info(L"Failed to create d3d11 query"));
+
             CASPAR_LOG(info) << L"D3D11: Selected adapter: " << adaptor_name_;
 
             CASPAR_LOG(info) << L"D3D11: Selected feature level: " << selected_level;
@@ -118,18 +132,57 @@ struct d3d_device::impl : public std::enable_shared_from_this<impl>
             CASPAR_THROW_EXCEPTION(bad_alloc() << msg_info(L"Failed to create d3d11 device"));
     }
 
-    std::shared_ptr<d3d_texture2d> open_shared_texture(void* handle)
+    std::shared_ptr<d3d_texture2d> create_texture(UINT width, UINT height, DXGI_FORMAT format)
     {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width                = width;
+        desc.Height               = height;
+        desc.MipLevels            = 1;
+        desc.ArraySize            = 1;
+        desc.Format               = format;
+        desc.SampleDesc.Count     = 1;
+        desc.Usage                = D3D11_USAGE_DEFAULT;
+        desc.BindFlags            = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        // Not shared: the texture never leaves this device, and Intel fails to register a shared texture with the
+        // GL interop (ERROR_OPEN_FAILED) unless it also gets a share handle through wglDXSetResourceShareHandleNV
+        desc.MiscFlags = 0;
+
         ID3D11Texture2D* tex = nullptr;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &tex)))
+            CASPAR_THROW_EXCEPTION(bad_alloc() << msg_info(L"Failed to create d3d11 texture"));
 
+        return std::make_shared<d3d_texture2d>(tex);
+    }
+
+    bool copy_shared_texture(void* handle, std::shared_ptr<d3d_texture2d>& dst)
+    {
         CComQIPtr<ID3D11Device1> dev = device_.get();
-        if (dev) {
-            auto hr = dev->OpenSharedResource1((HANDLE)(uintptr_t)handle, __uuidof(ID3D11Texture2D), (void**)(&tex));
-            if (SUCCEEDED(hr))
-                return std::make_shared<d3d_texture2d>(tex);
-        }
+        if (!dev)
+            return false;
 
-        return nullptr;
+        CComPtr<ID3D11Texture2D> src;
+        if (FAILED(dev->OpenSharedResource1((HANDLE)(uintptr_t)handle, __uuidof(ID3D11Texture2D), (void**)&src)))
+            return false;
+
+        D3D11_TEXTURE2D_DESC desc;
+        src->GetDesc(&desc);
+
+        if (!dst || dst->width() != desc.Width || dst->height() != desc.Height || dst->format() != desc.Format)
+            dst = create_texture(desc.Width, desc.Height, desc.Format);
+
+        std::lock_guard<std::mutex> lock(ctx_mutex_);
+
+        auto ctx = ctx_->context();
+        ctx->CopyResource(dst->texture(), src);
+
+        // Wait for the copy, so that the source can go back to CEF's pool when the caller returns
+        ctx->End(copy_query_);
+        ctx->Flush();
+        BOOL done = FALSE;
+        while (ctx->GetData(copy_query_, &done, sizeof(done), 0) == S_FALSE)
+            std::this_thread::yield();
+
+        return true;
     }
 };
 
@@ -146,9 +199,9 @@ void* d3d_device::device() const { return impl_->device_.get(); }
 
 std::shared_ptr<d3d_device_context> d3d_device::immedidate_context() { return impl_->ctx_; }
 
-std::shared_ptr<d3d_texture2d> d3d_device::open_shared_texture(void* handle)
+bool d3d_device::copy_shared_texture(void* handle, std::shared_ptr<d3d_texture2d>& dst)
 {
-    return impl_->open_shared_texture(handle);
+    return impl_->copy_shared_texture(handle, dst);
 }
 
 const std::shared_ptr<d3d_device>& d3d_device::get_device()

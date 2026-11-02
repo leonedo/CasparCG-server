@@ -25,17 +25,19 @@ class d3d_texture2d
 
     DXGI_FORMAT format() const { return format_; }
 
-    void* share_handle() const { return share_handle_; }
-
     ID3D11Texture2D* texture() const { return texture_; }
 
     uint32_t gl_texture_id() const { return gl_texture_id_; }
 
+    // Registers the texture with the d3d interop of the device, once
     void gen_gl_texture(std::shared_ptr<ogl::device>);
 
-  private:
-    HANDLE share_handle_;
+    // Hands the texture to OpenGL and back to D3D. Call on the OpenGL device thread, after gen_gl_texture. D3D must
+    // not touch the texture while it is locked.
+    void lock_gl_texture();
+    void unlock_gl_texture();
 
+  private:
     ID3D11Texture2D* texture_;
     uint32_t         width_  = 0;
     uint32_t         height_ = 0;
@@ -44,5 +46,6 @@ class d3d_texture2d
     std::weak_ptr<ogl::device> ogl_;
     HANDLE                     texture_handle_ = nullptr;
     uint32_t                   gl_texture_id_  = 0;
+    bool                       locked_         = false;
 };
 }}} // namespace caspar::accelerator::d3d

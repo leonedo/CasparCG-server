@@ -411,15 +411,11 @@ class html_client
             if (type != PET_VIEW)
                 return;
 
-            if (d3d_shared_buffer_) {
-                if (info.shared_texture_handle != d3d_shared_buffer_->share_handle())
-                    d3d_shared_buffer_.reset();
-            }
-
-            if (!d3d_shared_buffer_) {
-                d3d_shared_buffer_ = d3d_device_->open_shared_texture(info.shared_texture_handle);
-                if (!d3d_shared_buffer_)
-                    CASPAR_LOG(error) << print() << L" could not open shared texture!";
+            // CEF only lends its texture for the duration of this callback, so copy it into a texture of our own
+            // (created once and reused) before handing it to the mixer
+            if (!d3d_device_->copy_shared_texture(info.shared_texture_handle, d3d_shared_buffer_)) {
+                CASPAR_LOG(error) << print() << L" could not open shared texture!";
+                return;
             }
 
             if (d3d_shared_buffer_) {

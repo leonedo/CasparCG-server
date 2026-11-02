@@ -16,6 +16,13 @@ namespace caspar { namespace accelerator { namespace d3d {
 
 namespace {
 
+std::string to_hex(DWORD value)
+{
+    std::stringstream str;
+    str << std::hex << value;
+    return str.str();
+}
+
 // Diagnostics: describe the D3D texture and the GL texture the interop gives us for it. This only queries state
 // (no GL() checks, so nothing throws), and reports any GL error the queries raise.
 void log_interop_texture(ID3D11Texture2D* texture, GLuint gl_texture_id)
@@ -33,7 +40,7 @@ void log_interop_texture(ID3D11Texture2D* texture, GLuint gl_texture_id)
     std::wstringstream pending;
     for (GLenum err = glGetError(); err != GL_NO_ERROR; err = glGetError())
         pending << L" " << err;
-    CASPAR_LOG(info) << L"GL errors pending after wglDXRegisterObjectNV + wglDXLockObjectsNV:"
+    CASPAR_LOG(info) << L"GL errors pending after registering and locking the interop texture:"
                      << (pending.str().empty() ? L" none" : pending.str());
 
     GLint immutable_format = -1, immutable_levels = -1, min_filter = -1, mag_filter = -1, base_level = -1,
@@ -68,28 +75,11 @@ void log_interop_texture(ID3D11Texture2D* texture, GLuint gl_texture_id)
 d3d_texture2d::d3d_texture2d(ID3D11Texture2D* tex)
     : texture_(tex)
 {
-    share_handle_ = nullptr;
-
     D3D11_TEXTURE2D_DESC desc;
     texture_->GetDesc(&desc);
     width_  = desc.Width;
     height_ = desc.Height;
     format_ = desc.Format;
-
-    if ((desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) == 0) {
-        CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("D3D texture is not sharable."));
-    }
-
-    {
-        CComQIPtr<IDXGIResource1> res = texture_;
-        if (res) {
-            res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &share_handle_);
-        }
-    }
-
-    if (share_handle_ == nullptr || !wglDXSetResourceShareHandleNV(texture_, share_handle_)) {
-        CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("Failed to setup shared d3d texture."));
-    }
 }
 
 d3d_texture2d::~d3d_texture2d()
@@ -100,21 +90,16 @@ d3d_texture2d::~d3d_texture2d()
         ogl->dispatch_sync([&] {
             const std::shared_ptr<void> interop = ogl->d3d_interop();
             if (texture_handle_ != nullptr && interop != nullptr) {
-                wglDXUnlockObjectsNV(interop.get(), 1, &texture_handle_);
+                if (locked_)
+                    wglDXUnlockObjectsNV(interop.get(), 1, &texture_handle_);
                 wglDXUnregisterObjectNV(interop.get(), texture_handle_);
                 texture_handle_ = nullptr;
+                locked_         = false;
             }
 
             if (gl_texture_id_ != 0) {
                 GL(glDeleteTextures(1, &gl_texture_id_));
                 gl_texture_id_ = 0;
-            }
-
-            // TODO: This appears to be leaking something opengl, but it is not clear what that is.
-
-            if (share_handle_ != nullptr) {
-                CloseHandle(share_handle_);
-                share_handle_ = nullptr;
             }
         });
     }
@@ -143,9 +128,11 @@ void d3d_texture2d::gen_gl_texture(std::shared_ptr<ogl::device> ogl)
         texture_handle_ =
             wglDXRegisterObjectNV(interop.get(), texture_, gl_texture_id_, GL_TEXTURE_2D, WGL_ACCESS_READ_ONLY_NV);
         if (!texture_handle_) {
+            const auto error = GetLastError();
             GL(glDeleteTextures(1, &gl_texture_id_));
             gl_texture_id_ = 0;
-            CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("Failed to bind shared d3d texture."));
+            CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("Failed to bind shared d3d texture (error 0x" +
+                                                                   to_hex(error) + ")."));
         }
 
         // The texture the interop creates has a single level but keeps the default mipmapped min filter and max
@@ -154,18 +141,38 @@ void d3d_texture2d::gen_gl_texture(std::shared_ptr<ogl::device> ogl)
         GL(glTextureParameteri(gl_texture_id_, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
         GL(glTextureParameteri(gl_texture_id_, GL_TEXTURE_BASE_LEVEL, 0));
         GL(glTextureParameteri(gl_texture_id_, GL_TEXTURE_MAX_LEVEL, 0));
-
-        if (!wglDXLockObjectsNV(interop.get(), 1, &texture_handle_)) {
-            wglDXUnregisterObjectNV(interop.get(), texture_handle_);
-            texture_handle_ = nullptr;
-            GL(glDeleteTextures(1, &gl_texture_id_));
-            gl_texture_id_ = 0;
-            CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("Failed to lock shared d3d texture."));
-        }
-
-        static std::once_flag logged;
-        std::call_once(logged, [&] { log_interop_texture(texture_, gl_texture_id_); });
     });
+}
+
+void d3d_texture2d::lock_gl_texture()
+{
+    const std::shared_ptr<ogl::device> ogl     = ogl_.lock();
+    const std::shared_ptr<void>        interop = ogl ? ogl->d3d_interop() : nullptr;
+    if (texture_handle_ == nullptr || interop == nullptr) {
+        CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("Shared d3d texture is not registered."));
+    }
+
+    if (locked_)
+        return;
+
+    if (!wglDXLockObjectsNV(interop.get(), 1, &texture_handle_)) {
+        CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("Failed to lock shared d3d texture."));
+    }
+    locked_ = true;
+
+    static std::once_flag logged;
+    std::call_once(logged, [&] { log_interop_texture(texture_, gl_texture_id_); });
+}
+
+void d3d_texture2d::unlock_gl_texture()
+{
+    const std::shared_ptr<ogl::device> ogl     = ogl_.lock();
+    const std::shared_ptr<void>        interop = ogl ? ogl->d3d_interop() : nullptr;
+    if (!locked_ || texture_handle_ == nullptr || interop == nullptr)
+        return;
+
+    wglDXUnlockObjectsNV(interop.get(), 1, &texture_handle_);
+    locked_ = false;
 }
 
 }}} // namespace caspar::accelerator::d3d

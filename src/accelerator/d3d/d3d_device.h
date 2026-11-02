@@ -19,7 +19,10 @@ class d3d_device
 
     std::shared_ptr<class d3d_device_context> immedidate_context();
 
-    std::shared_ptr<class d3d_texture2d> open_shared_texture(void* handle);
+    // Copies the texture behind a shared handle (as CEF hands it to OnAcceleratedPaint) into dst, (re)creating dst
+    // when its size or format does not match, and waits for the copy to finish. The shared texture is not kept
+    // open. Returns false if the handle cannot be opened.
+    bool copy_shared_texture(void* handle, std::shared_ptr<class d3d_texture2d>& dst);
 
     static const std::shared_ptr<d3d_device>& get_device();
 

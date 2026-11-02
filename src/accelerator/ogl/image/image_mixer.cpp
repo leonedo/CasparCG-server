@@ -383,14 +383,24 @@ struct image_mixer::impl
         if (d3d_texture->gl_texture_id() == 0)
             d3d_texture->gen_gl_texture(ogl_);
 
-        // copy directx texture to gl texture
+        // copy directx texture to gl texture, keeping it locked for gl only until the copy is done
         auto gl_texture = ogl_->dispatch_sync([=] {
+            d3d_texture->lock_gl_texture();
             return ogl_->copy_async(
                 d3d_texture->gl_texture_id(), d3d_texture->width(), d3d_texture->height(), 4, depth);
         });
 
+        std::shared_ptr<texture> copied;
+        try {
+            copied = gl_texture.get();
+        } catch (...) {
+            ogl_->dispatch_sync([=] { d3d_texture->unlock_gl_texture(); });
+            throw;
+        }
+        ogl_->dispatch_sync([=] { d3d_texture->unlock_gl_texture(); });
+
         // make gl texture to draw
-        std::vector<future_texture> textures{make_ready_future(gl_texture.get())};
+        std::vector<future_texture> textures{make_ready_future(std::move(copied))};
 
         std::weak_ptr<image_mixer::impl> weak_self = shared_from_this();
         core::pixel_format_desc          desc(core::pixel_format::bgra);
