@@ -48,12 +48,43 @@
 #include <tbb/concurrent_unordered_map.h>
 
 #include <array>
+#include <atomic>
+#include <cstring>
 #include <future>
+#include <sstream>
 #include <thread>
 
 namespace caspar { namespace accelerator { namespace ogl {
 
 using namespace boost::asio;
+
+namespace {
+
+void GLAPIENTRY debug_message_callback(GLenum        source,
+                                       GLenum        type,
+                                       GLuint        id,
+                                       GLenum        severity,
+                                       GLsizei       length,
+                                       const GLchar* message,
+                                       const void*   user_param)
+{
+    if (type != GL_DEBUG_TYPE_ERROR)
+        return;
+
+    // Log the first 50 errors and then one every 500, so an error raised every frame does not flood the log
+    static std::atomic<uint64_t> count{0};
+    const auto                   n = count++;
+    if (n >= 50 && (n - 50) % 500 != 0)
+        return;
+
+    std::wstringstream str;
+    str << L"OpenGL debug error #" << (n + 1) << L" (source 0x" << std::hex << source << L", id 0x" << id
+        << L", severity 0x" << severity << std::dec << L"): "
+        << u16(std::string(message, length >= 0 ? static_cast<size_t>(length) : std::strlen(message)));
+    CASPAR_LOG(warning) << str.str();
+}
+
+} // namespace
 
 struct device::impl : public std::enable_shared_from_this<impl>
 {
@@ -103,6 +134,13 @@ struct device::impl : public std::enable_shared_from_this<impl>
                    u16(reinterpret_cast<const char*>(GL2(glGetString(GL_VENDOR))));
 
         CASPAR_LOG(info) << L"Initialized OpenGL " << version();
+
+        if (GLEW_KHR_debug) {
+            GL(glEnable(GL_DEBUG_OUTPUT));
+            GL(glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS));
+            GL(glDebugMessageCallback(debug_message_callback, nullptr));
+            CASPAR_LOG(info) << L"OpenGL debug output enabled (KHR_debug).";
+        }
 
         if (!GLEW_VERSION_4_5 && !glewIsSupported("GL_ARB_sync GL_ARB_shader_objects GL_ARB_multitexture "
                                                   "GL_ARB_direct_state_access GL_ARB_texture_barrier")) {

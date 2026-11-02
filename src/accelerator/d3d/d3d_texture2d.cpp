@@ -1,6 +1,7 @@
 #include "d3d_texture2d.h"
 
 #include <common/gl/gl_check.h>
+#include <common/log.h>
 
 #include <GL/glew.h>
 #include <GL/wglew.h>
@@ -8,7 +9,61 @@
 
 #include "../ogl/util/device.h"
 
+#include <mutex>
+#include <sstream>
+
 namespace caspar { namespace accelerator { namespace d3d {
+
+namespace {
+
+// Diagnostics: describe the D3D texture and the GL texture the interop gives us for it. This only queries state
+// (no GL() checks, so nothing throws), and reports any GL error the queries raise.
+void log_interop_texture(ID3D11Texture2D* texture, GLuint gl_texture_id)
+{
+    D3D11_TEXTURE2D_DESC desc;
+    texture->GetDesc(&desc);
+
+    std::wstringstream d3d;
+    d3d << L"D3D11 interop texture: " << desc.Width << L"x" << desc.Height << L", DXGI format " << desc.Format
+        << L", mip levels " << desc.MipLevels << L", array size " << desc.ArraySize << L", samples "
+        << desc.SampleDesc.Count << L", usage " << desc.Usage << std::hex << L", bind flags 0x" << desc.BindFlags
+        << L", misc flags 0x" << desc.MiscFlags;
+    CASPAR_LOG(info) << d3d.str();
+
+    std::wstringstream pending;
+    for (GLenum err = glGetError(); err != GL_NO_ERROR; err = glGetError())
+        pending << L" " << err;
+    CASPAR_LOG(info) << L"GL errors pending after wglDXRegisterObjectNV + wglDXLockObjectsNV:"
+                     << (pending.str().empty() ? L" none" : pending.str());
+
+    GLint immutable_format = -1, immutable_levels = -1, min_filter = -1, mag_filter = -1, base_level = -1,
+          max_level = -1, internal_format = -1, width = -1, height = -1;
+    const GLboolean is_texture = glIsTexture(gl_texture_id);
+    glGetTextureParameteriv(gl_texture_id, GL_TEXTURE_IMMUTABLE_FORMAT, &immutable_format);
+    glGetTextureParameteriv(gl_texture_id, GL_TEXTURE_IMMUTABLE_LEVELS, &immutable_levels);
+    glGetTextureParameteriv(gl_texture_id, GL_TEXTURE_MIN_FILTER, &min_filter);
+    glGetTextureParameteriv(gl_texture_id, GL_TEXTURE_MAG_FILTER, &mag_filter);
+    glGetTextureParameteriv(gl_texture_id, GL_TEXTURE_BASE_LEVEL, &base_level);
+    glGetTextureParameteriv(gl_texture_id, GL_TEXTURE_MAX_LEVEL, &max_level);
+    glGetTextureLevelParameteriv(gl_texture_id, 0, GL_TEXTURE_INTERNAL_FORMAT, &internal_format);
+    glGetTextureLevelParameteriv(gl_texture_id, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTextureLevelParameteriv(gl_texture_id, 0, GL_TEXTURE_HEIGHT, &height);
+
+    std::wstringstream errors;
+    for (GLenum err = glGetError(); err != GL_NO_ERROR; err = glGetError())
+        errors << L" " << err;
+
+    std::wstringstream gl;
+    gl << L"GL interop texture " << gl_texture_id << L": is texture " << static_cast<int>(is_texture)
+       << L", immutable format " << immutable_format << L", immutable levels " << immutable_levels << std::hex
+       << L", min filter 0x" << min_filter << L", mag filter 0x" << mag_filter << std::dec << L", base level "
+       << base_level << L", max level " << max_level << std::hex << L", internal format 0x" << internal_format
+       << std::dec << L", level 0 " << width << L"x" << height << L", GL errors from these queries:"
+       << (errors.str().empty() ? L" none" : errors.str());
+    CASPAR_LOG(info) << gl.str();
+}
+
+} // namespace
 
 d3d_texture2d::d3d_texture2d(ID3D11Texture2D* tex)
     : texture_(tex)
@@ -100,6 +155,9 @@ void d3d_texture2d::gen_gl_texture(std::shared_ptr<ogl::device> ogl)
             gl_texture_id_ = 0;
             CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("Failed to lock shared d3d texture."));
         }
+
+        static std::once_flag logged;
+        std::call_once(logged, [&] { log_interop_texture(texture_, gl_texture_id_); });
     });
 }
 
