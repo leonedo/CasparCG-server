@@ -148,6 +148,13 @@ void d3d_texture2d::gen_gl_texture(std::shared_ptr<ogl::device> ogl)
             CASPAR_THROW_EXCEPTION(gl::ogl_exception() << msg_info("Failed to bind shared d3d texture."));
         }
 
+        // The texture the interop creates has a single level but keeps the default mipmapped min filter and max
+        // level, so it is incomplete and some drivers (Intel) then refuse glCopyImageSubData from it.
+        GL(glTextureParameteri(gl_texture_id_, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+        GL(glTextureParameteri(gl_texture_id_, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+        GL(glTextureParameteri(gl_texture_id_, GL_TEXTURE_BASE_LEVEL, 0));
+        GL(glTextureParameteri(gl_texture_id_, GL_TEXTURE_MAX_LEVEL, 0));
+
         if (!wglDXLockObjectsNV(interop.get(), 1, &texture_handle_)) {
             wglDXUnregisterObjectNV(interop.get(), texture_handle_);
             texture_handle_ = nullptr;
